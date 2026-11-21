@@ -1,0 +1,13 @@
+services:
+  houserent:
+    build: .
+    ports: ["3000:3000"]
+    volumes: ["houserent-data:/data"]   # database + uploaded photos
+    environment:
+      BASE_URL: ${BASE_URL:-http://localhost:3000}   # public https URL in production (used in email links)
+      SMTP_URL: ${SMTP_URL:-}                         # e.g. smtps://user:pass@smtp.example.com
+      MAIL_FROM: ${MAIL_FROM:-House Hunting <no-reply@example.com>}
+      TRUST_PROXY: ${TRUST_PROXY:-}                   # set to 1 behind a reverse proxy / platform load balancer
+    restart: unless-stopped
+volumes:
+  houserent-data:
