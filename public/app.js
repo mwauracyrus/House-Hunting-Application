@@ -18,8 +18,13 @@ const guard = fn => async (...a) => { try { await fn(...a); } catch (e) { toast(
 function renderNav() {
   $('#nav').innerHTML = `<a class="brand" href="#/">🏠 House Hunting</a><a href="#/">Browse</a>` + (me
     ? (me.role === 'owner' ? `<a href="#/dashboard">My properties</a>` : `<a href="#/favorites">Saved</a>`) +
-      (me.is_admin ? `<a href="#/admin">Admin</a>` : '') + `<a href="#/messages">Messages<span id="unread"></span></a><span class="mute">${esc(me.name)}</span><button id="logout">Log out</button>`
+      (me.is_admin ? `<a href="#/admin">Admin</a>` : '') + `<a href="#/messages">Messages<span id="unread"></span></a><a href="#/account" title="My account">${esc(me.name)}</a><button id="logout">Log out</button>`
     : `<a href="#/login">Log in</a><a class="btn primary" href="#/register">Sign up</a>`);
+  const bn = $('#banner');
+  if (me && me.verificationRequired && !me.email_verified) {
+    bn.innerHTML = `<div class="banner">📧 Please verify your email address (${esc(me.email)}) to list homes or send messages. <button id="resend">Resend email</button></div>`;
+    $('#resend').onclick = guard(async () => { await api('/resend-verification', { method: 'POST' }); toast('Verification email sent. Check your inbox.'); });
+  } else bn.innerHTML = '';
   if (me) refreshUnread();
   if (me) $('#logout').onclick = guard(async () => { await api('/logout', { method: 'POST' }); me = null; renderNav(); location.hash = '#/'; });
 }
@@ -186,13 +191,16 @@ function pageAuth(mode) {
     ${reg ? `<label>Name<input name="name" required></label><label>Phone<input name="phone"></label>
     <label>I am a<select name="role"><option value="renter">Renter (looking for a home)</option><option value="owner">Owner (listing vacant homes)</option></select></label>` : ''}
     <label>Email<input name="email" type="email" required></label><label>Password${reg ? ' (min 8 characters)' : ''}<input name="password" type="password" required minlength="${reg ? 8 : 1}"></label>
+    ${reg ? '<label class="chk" style="margin-top:8px"><input type="checkbox" name="agree" required> <span>I agree to the <a href="#/terms" target="_blank">Terms of Use</a> and <a href="#/privacy" target="_blank">Privacy Policy</a></span></label>' : ''}
     <p><button class="primary">${reg ? 'Sign up' : 'Log in'}</button></p>
     ${reg ? '' : '<p class="mute"><a href="#/forgot">Forgot password?</a></p>'}
     <p class="mute">${reg ? 'Have an account? <a href="#/login">Log in</a>' : 'New here? <a href="#/register">Sign up</a>'}</p></form>`;
   $('#af').onsubmit = guard(async e => {
     e.preventDefault();
-    await api('/' + mode, { method: 'POST', body: Object.fromEntries(new FormData(e.target)) });
+    const d = Object.fromEntries(new FormData(e.target)); if (reg) d.agree = !!d.agree;
+    await api('/' + mode, { method: 'POST', body: d });
     me = await api('/me'); renderNav();
+    if (reg && me.verificationRequired && !me.email_verified) toast('Account created. Please check your email to verify your address.');
     location.hash = me.role === 'owner' ? '#/dashboard' : '#/';
   });
 }
@@ -249,6 +257,80 @@ const pageThread = id => guard(async () => {
   });
   poll = setInterval(async () => { try { draw((await api('/threads/' + id)).messages); } catch {} }, 8000);
 });
+
+// ---------- verification, account, legal ----------
+const pageVerify = token => guard(async () => {
+  $('#view').innerHTML = '<div class="panel auth"><p>Verifying…</p></div>';
+  try {
+    await api('/verify', { method: 'POST', body: { token } });
+    me = await api('/me'); renderNav();
+    $('#view').innerHTML = '<div class="panel auth"><h2 style="margin-top:0">Email verified ✅</h2><p>Thanks — your account is ready to use.</p><a class="btn primary" href="#/">Start browsing</a></div>';
+  } catch (e) {
+    $('#view').innerHTML = `<div class="panel auth"><h2 style="margin-top:0">Link problem</h2><p>${esc(e.message)}</p><a class="btn" href="#/login">Log in</a></div>`;
+  }
+});
+
+const pageAccount = guard(async () => {
+  if (!me) return (location.hash = '#/login');
+  $('#view').innerHTML = `<h2>My account</h2>
+    <div class="panel"><b>${esc(me.name)}</b> <span class="tag">${esc(me.role)}</span>${me.is_admin ? ' <span class="tag">admin</span>' : ''}
+      <div class="mute">${esc(me.email)}${me.phone ? ' · ' + esc(me.phone) : ''}${me.verificationRequired ? (me.email_verified ? ' · ✅ email verified' : ' · ⚠ email not verified') : ''}</div></div>
+    <form class="panel" id="pwf" style="max-width:440px"><h3 style="margin-top:0">Change password</h3>
+      <label>Current password<input type="password" name="current" required autocomplete="current-password"></label>
+      <label>New password (min 8 characters)<input type="password" name="password" minlength="8" required autocomplete="new-password"></label>
+      <p><button class="primary">Change password</button></p><p class="mute">Other devices will be signed out.</p></form>
+    <form class="panel" id="delf" style="max-width:440px;border-color:#d64545"><h3 style="margin-top:0;color:var(--bad)">Delete my account</h3>
+      <p class="mute">This permanently deletes your profile${me.role === 'owner' ? ', all your listings and their photos' : ' and your saved homes'}, and the conversations you took part in. It cannot be undone.</p>
+      <label>Confirm with your password<input type="password" name="password" required autocomplete="current-password"></label>
+      <p><button class="danger">Delete my account permanently</button></p></form>
+    <p class="mute"><a href="#/privacy">Privacy Policy</a> · <a href="#/terms">Terms of Use</a></p>`;
+  $('#pwf').onsubmit = guard(async e => {
+    e.preventDefault();
+    await api('/me/password', { method: 'POST', body: Object.fromEntries(new FormData(e.target)) });
+    e.target.reset(); toast('Password changed');
+  });
+  $('#delf').onsubmit = guard(async e => {
+    e.preventDefault();
+    if (!confirm('Permanently delete your account and everything in it? This cannot be undone.')) return;
+    await api('/me', { method: 'DELETE', body: Object.fromEntries(new FormData(e.target)) });
+    me = null; renderNav(); toast('Your account has been deleted.'); location.hash = '#/';
+  });
+});
+
+function pageLegal(kind) {
+  const contact = opts.contactEmail ? `<a href="mailto:${esc(opts.contactEmail)}">${esc(opts.contactEmail)}</a>` : 'the site administrator (contact address not set yet)';
+  const privacy = `<h1>Privacy Policy</h1><p class="mute">Last updated: 22 November 2026</p>
+    <h2>1. Who we are</h2><p>House Hunting is an online noticeboard where owners and caretakers list vacant rooms and houses for rent, and people looking for a home can search and contact them. Questions about your data: ${contact}.</p>
+    <h2>2. What we collect</h2><ul>
+      <li><b>Account details:</b> your name, email address, optional phone number, whether you are a renter or owner, and your password (stored only in scrambled form; we cannot read it).</li>
+      <li><b>Listings you publish:</b> descriptions, location and street, map position, rent and utility details, photos, and the contact name, role and phone number you choose to show.</li>
+      <li><b>Messages and activity:</b> messages between users, saved homes, and reports you submit.</li>
+      <li><b>Technical data:</b> a login cookie, and your IP address in server logs and abuse protection.</li></ul>
+    <h2>3. How we use it</h2><p>To run the service: show listings, let users message each other, send emails (email verification, password resets and message notifications), keep the site safe, and handle reports and moderation.</p>
+    <h2>4. Who can see what</h2><ul>
+      <li><b>Public:</b> everything in a listing, including the contact phone number the owner enters. Only publish a number you are happy to share.</li>
+      <li><b>Private:</b> your email address and account details are not shown to other users. Messages are visible to the people in that conversation. The site operator can technically access stored data and will only do so for security, abuse or legal reasons.</li></ul>
+    <h2>5. Other services involved</h2><p>Maps and address look-ups use OpenStreetMap: your browser contacts their servers, which therefore see your IP address and, for look-ups, the address being searched. Emails are sent through an email provider, and the site runs on a hosting provider. We do not sell your data and we show no advertising.</p>
+    <h2>6. Cookies</h2><p>We use one essential cookie to keep you logged in. No advertising or tracking cookies.</p>
+    <h2>7. Keeping and deleting data</h2><p>We keep your data while your account exists. You can delete your account at any time from the Account page; this removes your profile, listings, photos, saved homes and conversations. Backup copies may remain for a limited time before they are overwritten.</p>
+    <h2>8. Your rights</h2><p>Under the Kenya Data Protection Act, 2019, you may ask to see, correct or delete your personal data and may object to certain uses. Contact us using the address above. You may also complain to the Office of the Data Protection Commissioner (odpc.go.ke).</p>
+    <h2>9. Security</h2><p>We protect data with measures such as hashed passwords and encrypted connections, but no system is completely secure.</p>
+    <h2>10. Age</h2><p>The service is for people aged 18 and over.</p>
+    <h2>11. Changes</h2><p>If we change this policy we will update the date above.</p>`;
+  const terms = `<h1>Terms of Use</h1><p class="mute">Last updated: 22 November 2026</p>
+    <h2>1. What this service is</h2><p>House Hunting is a platform that lets owners and caretakers advertise vacant properties and lets renters contact them. We are not a landlord, agent or party to any tenancy agreement, and we do not guarantee that any listing is accurate or available.</p>
+    <h2>2. Your account</h2><p>You must be 18 or over and give accurate information. Keep your password secret; you are responsible for activity on your account.</p>
+    <h2>3. Rules for owners and caretakers</h2><ul><li>Only list properties you own or are authorised to let.</li><li>Keep rent, utilities, photos and availability accurate and up to date, and mark a home as rented once it is taken.</li><li>Use your own photos or ones you have permission to use.</li><li>Do not discriminate unlawfully or mislead renters.</li></ul>
+    <h2>4. Staying safe as a renter</h2><ul><li>View a property in person before paying anything.</li><li>Be careful with anyone asking for money upfront, such as a “booking fee” or deposit, before you have seen the home and met the owner or caretaker.</li><li>Check that the person who shows you the home is the owner or authorised by them.</li><li>Report suspicious listings with the “Report this listing” link.</li></ul>
+    <p>The site does not currently handle rent or deposit payments, and nobody on the site is authorised to collect them on our behalf.</p>
+    <h2>5. Not allowed</h2><p>Scams and fake listings, impersonation, harassment, spam, illegal content, collecting other users’ contact details in bulk, and trying to disrupt or break into the service.</p>
+    <h2>6. Moderation</h2><p>We may hide or remove listings and suspend or delete accounts that break these terms or put others at risk.</p>
+    <h2>7. Your content</h2><p>You keep ownership of what you post. You allow us to store and display it on the service so that it can operate.</p>
+    <h2>8. No guarantees</h2><p>The service is provided “as is”. To the extent the law allows, we are not responsible for dealings between users, for inaccurate listings, or for losses arising from them.</p>
+    <h2>9. Ending your use</h2><p>You can stop using the service and delete your account at any time from the Account page.</p>
+    <h2>10. Changes and law</h2><p>We may update these terms and will change the date above when we do. These terms are governed by the laws of Kenya. Contact: ${contact}.</p>`;
+  $('#view').innerHTML = `<div class="panel legal">${kind === 'terms' ? terms : privacy}</div>`;
+}
 
 // ---------- admin ----------
 let adminQ = '';
@@ -430,6 +512,9 @@ function route() {
   else if (a === 'edit') pageEdit(b)();
   else if (a === 'favorites') pageFavorites();
   else if (a === 'admin') pageAdmin(b)();
+  else if (a === 'verify') pageVerify(b)();
+  else if (a === 'account') pageAccount();
+  else if (a === 'privacy' || a === 'terms') pageLegal(a);
   else if (a === 'forgot') pageForgot();
   else if (a === 'reset') pageReset(b);
   else if (a === 'messages') (b ? pageThread(b)() : pageInbox());

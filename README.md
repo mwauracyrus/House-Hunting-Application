@@ -25,3 +25,14 @@ Create an account normally, then on the server run `node make-admin.js you@examp
 (Docker: `docker compose exec houserent node make-admin.js you@example.com`; add `--revoke` to remove).
 Admins get an **Admin** link: review reports, hide/unhide or delete listings, suspend/reinstate or delete users.
 Hidden listings and suspended owners disappear from public search; every admin action is recorded in the `admin_log` table.
+
+## Email verification, accounts and legal pages
+- New accounts must verify their email before listing homes or sending messages **when real email sending is on** (`SMTP_URL` set).
+  Without `SMTP_URL`, accounts are verified automatically so nobody is locked out. `REQUIRE_EMAIL_VERIFICATION=1` forces it on
+  (links then appear in `docker compose logs`); `=0` forces it off. Accounts created before this feature stay verified.
+- Users can change their password and delete their account from **My account** (click your name in the top bar).
+- `/#/privacy` and `/#/terms` contain a plain-English Privacy Policy and Terms of Use. They are a starting template, **not legal advice**:
+  have them reviewed, and set `CONTACT_EMAIL` so users know who to contact (and check ODPC registration requirements).
+
+## Deploying
+See `deploy/DEPLOY.md` (VPS + Docker + automatic HTTPS).

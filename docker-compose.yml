@@ -7,6 +7,8 @@ services:
       BASE_URL: ${BASE_URL:-http://localhost:3000}   # public https URL in production (used in email links)
       SMTP_URL: ${SMTP_URL:-}                         # e.g. smtps://user:pass@smtp.example.com
       MAIL_FROM: ${MAIL_FROM:-House Hunting <no-reply@example.com>}
+      CONTACT_EMAIL: ${CONTACT_EMAIL:-}                 # shown in the Privacy Policy and Terms
+      REQUIRE_EMAIL_VERIFICATION: ${REQUIRE_EMAIL_VERIFICATION:-}   # 1 = force on, 0 = off, empty = on only when SMTP_URL is set
       TRUST_PROXY: ${TRUST_PROXY:-}                   # set to 1 behind a reverse proxy / platform load balancer
     restart: unless-stopped
 volumes:

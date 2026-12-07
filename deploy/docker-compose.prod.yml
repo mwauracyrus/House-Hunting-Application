@@ -1,0 +1,27 @@
+# Production stack: the app (private) + Caddy (public, automatic HTTPS).
+# Run from this folder:  docker compose -f docker-compose.prod.yml --env-file .env up -d --build
+services:
+  houserent:
+    build: ..
+    restart: unless-stopped
+    volumes: ["houserent-data:/data"]          # database + photos: back this up
+    environment:
+      BASE_URL: https://${DOMAIN}
+      SMTP_URL: ${SMTP_URL}
+      MAIL_FROM: ${MAIL_FROM}
+      CONTACT_EMAIL: ${CONTACT_EMAIL}
+      REQUIRE_EMAIL_VERIFICATION: "1"
+      TRUST_PROXY: "1"                          # one proxy (Caddy) in front
+    expose: ["3000"]                            # not published to the internet
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment: { DOMAIN: "${DOMAIN}" }
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data                        # keeps the HTTPS certificates
+    depends_on: [houserent]
+volumes:
+  houserent-data:
+  caddy-data:

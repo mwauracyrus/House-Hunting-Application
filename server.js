@@ -71,6 +71,13 @@ const addCol = (t, c, def) => { if (!db.prepare(`PRAGMA table_info(${t})`).all()
 addCol('users', 'is_admin', 'INTEGER NOT NULL DEFAULT 0');
 addCol('users', 'suspended', 'INTEGER NOT NULL DEFAULT 0');
 addCol('properties', 'hidden', 'INTEGER NOT NULL DEFAULT 0');
+const hadVerified = db.prepare('PRAGMA table_info(users)').all().some(c => c.name === 'email_verified');
+addCol('users', 'email_verified', 'INTEGER NOT NULL DEFAULT 0');
+addCol('users', 'terms_accepted_at', 'TEXT');
+if (!hadVerified) db.exec('UPDATE users SET email_verified=1');   // accounts that existed before verification was added stay usable
+db.exec(`CREATE TABLE IF NOT EXISTS verify_tokens (
+  token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at INTEGER NOT NULL
+);`);
 db.exec(`CREATE TABLE IF NOT EXISTS reports (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   property_id INTEGER NOT NULL REFERENCES properties(id) ON DELETE CASCADE,
@@ -127,6 +134,18 @@ function sendMail(to, subject, text) {
   } catch (e) { console.error('[mail] error:', e.message); }
 }
 
+// Email verification is enforced when real email sending is configured (SMTP_URL), or when REQUIRE_EMAIL_VERIFICATION=1.
+// REQUIRE_EMAIL_VERIFICATION=0 turns it off. Without email sending, new accounts are verified automatically so nobody gets locked out.
+const VERIFY_REQUIRED = process.env.REQUIRE_EMAIL_VERIFICATION === '1' || (process.env.REQUIRE_EMAIL_VERIFICATION !== '0' && !!transporter);
+const CONTACT_EMAIL = str(process.env.CONTACT_EMAIL || '', 200);
+function sendVerification(u) {
+  const token = crypto.randomBytes(32).toString('hex');
+  db.prepare('DELETE FROM verify_tokens WHERE user_id=?').run(u.id);
+  db.prepare('INSERT INTO verify_tokens (token_hash,user_id,expires_at) VALUES (?,?,?)')
+    .run(crypto.createHash('sha256').update(token).digest('hex'), u.id, Date.now() + 24 * 60 * 60 * 1000);
+  sendMail(u.email, 'Verify your House Hunting email', `Hi ${u.name},\n\nPlease confirm your email address (link valid for 24 hours):\n${BASE_URL}/#/verify/${token}\n\nIf you didn't create an account, ignore this email.`);
+}
+
 const hits = new Map();
 setInterval(() => { const now = Date.now(); for (const [k, v] of hits) if (!v.some(t => now - t < 900000)) hits.delete(k); }, 600000).unref();
 const limit = (max, winMs = 15 * 60 * 1000) => (req, res, next) => {
@@ -143,7 +162,7 @@ app.disable('x-powered-by');
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
-  res.setHeader('Referrer-Policy', 'same-origin');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin'); // map tile servers (OpenStreetMap) refuse requests that carry no Referer
   res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://tile.openstreetmap.org; connect-src 'self' https://nominatim.openstreetmap.org; frame-ancestors 'none'; base-uri 'self'; form-action 'self'");
   if (PROD) res.setHeader('Strict-Transport-Security', 'max-age=15552000');
   next();
@@ -159,10 +178,11 @@ function cookies(req) {
 }
 app.use((req, _res, next) => {
   const t = cookies(req).sid;
-  req.user = t ? db.prepare('SELECT u.id,u.name,u.email,u.phone,u.role,u.is_admin FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND u.suspended=0 AND s.created_at > datetime(\'now\', \'-' + SESSION_DAYS + ' days\')').get(t) : null;
+  req.user = t ? db.prepare('SELECT u.id,u.name,u.email,u.phone,u.role,u.is_admin,u.email_verified FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND u.suspended=0 AND s.created_at > datetime(\'now\', \'-' + SESSION_DAYS + ' days\')').get(t) : null;
   next();
 });
 const needUser = (req, res, next) => req.user ? next() : fail(res, 401, 'Please log in');
+const needVerified = (req, res, next) => (!VERIFY_REQUIRED || req.user.email_verified) ? next() : fail(res, 403, 'Please verify your email address first. Check your inbox for the link.');
 const needAdmin = (req, res, next) => req.user && req.user.is_admin ? next() : fail(res, 403, 'Admin only');
 const needOwner = (req, res, next) => req.user && req.user.role === 'owner' ? next() : fail(res, 403, 'Owner account required');
 
@@ -177,10 +197,12 @@ app.post('/api/register', limit(10), (req, res) => {
   const role = req.body.role === 'owner' ? 'owner' : 'renter';
   if (!name || !/^\S+@\S+\.\S+$/.test(email)) return fail(res, 400, 'Valid name and email required');
   if (pw.length < 8) return fail(res, 400, 'Password must be at least 8 characters');
+  if (![true, 'true', 'on'].includes(req.body.agree)) return fail(res, 400, 'Please accept the Terms of Use and Privacy Policy');
   if (db.prepare('SELECT 1 FROM users WHERE email=?').get(email)) return fail(res, 409, 'Email already registered');
   const salt = crypto.randomBytes(16).toString('hex');
-  const r = db.prepare('INSERT INTO users (name,email,phone,role,salt,hash) VALUES (?,?,?,?,?,?)')
-    .run(name, email, str(req.body.phone, 40), role, salt, hashPw(pw, salt));
+  const r = db.prepare("INSERT INTO users (name,email,phone,role,salt,hash,email_verified,terms_accepted_at) VALUES (?,?,?,?,?,?,?,datetime('now'))")
+    .run(name, email, str(req.body.phone, 40), role, salt, hashPw(pw, salt), VERIFY_REQUIRED ? 0 : 1);
+  if (VERIFY_REQUIRED) sendVerification({ id: Number(r.lastInsertRowid), name, email });
   startSession(res, Number(r.lastInsertRowid));
   res.status(201).json({ id: Number(r.lastInsertRowid), name, email, role });
 });
@@ -226,7 +248,45 @@ app.post('/api/logout', (req, res) => {
   res.status(204).end();
 });
 
-app.get('/api/me', (req, res) => res.json(req.user));
+app.get('/api/me', (req, res) => res.json(req.user ? { ...req.user, verificationRequired: VERIFY_REQUIRED } : null));
+
+app.post('/api/verify', limit(20), (req, res) => {
+  const h = crypto.createHash('sha256').update(String(req.body.token || '')).digest('hex');
+  const t = db.prepare('SELECT * FROM verify_tokens WHERE token_hash=?').get(h);
+  if (!t || t.expires_at < Date.now()) return fail(res, 400, 'This verification link is invalid or has expired. Log in and request a new one.');
+  db.prepare('UPDATE users SET email_verified=1 WHERE id=?').run(t.user_id);
+  db.prepare('DELETE FROM verify_tokens WHERE user_id=?').run(t.user_id);
+  res.json({ ok: true });
+});
+
+app.post('/api/resend-verification', needUser, limit(5), (req, res) => {
+  if (!req.user.email_verified) sendVerification(req.user);
+  res.json({ ok: true });
+});
+
+const checkPw = (userId, pw) => {
+  const u = db.prepare('SELECT salt, hash FROM users WHERE id=?').get(userId);
+  return !!u && crypto.timingSafeEqual(Buffer.from(hashPw(String(pw || ''), u.salt), 'hex'), Buffer.from(u.hash, 'hex'));
+};
+
+app.post('/api/me/password', needUser, limit(10), (req, res) => {
+  if (!checkPw(req.user.id, req.body.current)) return fail(res, 403, 'Your current password is wrong');
+  const pw = String(req.body.password || '');
+  if (pw.length < 8) return fail(res, 400, 'New password must be at least 8 characters');
+  const salt = crypto.randomBytes(16).toString('hex');
+  db.prepare('UPDATE users SET salt=?, hash=? WHERE id=?').run(salt, hashPw(pw, salt), req.user.id);
+  db.prepare('DELETE FROM sessions WHERE user_id=? AND token<>?').run(req.user.id, cookies(req).sid || '');   // sign out other devices
+  res.json({ ok: true });
+});
+
+app.delete('/api/me', needUser, limit(10), (req, res) => {
+  if (req.user.is_admin) return fail(res, 400, 'Admin accounts cannot be deleted here. Remove admin rights first: node make-admin.js <email> --revoke');
+  if (!checkPw(req.user.id, req.body.password)) return fail(res, 403, 'Wrong password');
+  db.prepare('SELECT id FROM properties WHERE owner_id=?').all(req.user.id).forEach(p => deleteProperty(p.id));   // also removes their photo files
+  db.prepare('DELETE FROM users WHERE id=?').run(req.user.id);   // cascades: sessions, favorites, reports, messages, tokens
+  res.setHeader('Set-Cookie', 'sid=; HttpOnly; Path=/; Max-Age=0');
+  res.status(204).end();
+});
 
 // ---------- properties ----------
 const withPhotos = rows => {
@@ -289,7 +349,7 @@ function propData(b, requirePhone = false) {
   return d;
 }
 
-app.post('/api/properties', needOwner, (req, res) => {
+app.post('/api/properties', needOwner, needVerified, (req, res) => {
   try {
     const d = propData(req.body, true), cols = Object.keys(d);
     const r = db.prepare(`INSERT INTO properties (owner_id,${cols.join(',')}) VALUES (?,${cols.map(() => '?').join(',')})`).run(req.user.id, ...cols.map(c => d[c]));
@@ -323,7 +383,7 @@ app.delete('/api/properties/:id', needOwner, ownProp, (req, res) => { deleteProp
 
 // ---------- photos ----------
 const MIME = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' };
-app.post('/api/properties/:id/photos', needOwner, ownProp, (req, res) => {
+app.post('/api/properties/:id/photos', needOwner, needVerified, ownProp, (req, res) => {
   const m = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(String(req.body.data || ''));
   if (!m) return fail(res, 400, 'Image must be a JPEG, PNG or WebP');
   if (db.prepare('SELECT COUNT(*) c FROM photos WHERE property_id=?').get(req.prop.id).c >= 8) return fail(res, 400, 'Maximum 8 photos per property');
@@ -346,7 +406,7 @@ app.delete('/api/properties/:id/photos/:pid', needOwner, ownProp, (req, res) => 
 // ---------- messaging (an inquiry is a thread between one renter and the property's owner) ----------
 const snippet = t => t.length > 300 ? t.slice(0, 300) + '…' : t;
 
-app.post('/api/properties/:id/inquiries', needUser, (req, res) => {
+app.post('/api/properties/:id/inquiries', needUser, needVerified, (req, res) => {
   const p = db.prepare("SELECT p.*, u.email AS owner_email, u.name AS owner_name FROM properties p JOIN users u ON u.id=p.owner_id WHERE p.id=? AND p.status='vacant' AND p.hidden=0 AND u.suspended=0").get(req.params.id);
   if (!p) return fail(res, 404, 'Property not available');
   if (p.owner_id === req.user.id) return fail(res, 400, 'You cannot message yourself');
@@ -399,7 +459,7 @@ app.get('/api/threads/:id', needUser, (req, res) => {
   });
 });
 
-app.post('/api/threads/:id/messages', needUser, limit(60, 60 * 1000), (req, res) => {
+app.post('/api/threads/:id/messages', needUser, needVerified, limit(60, 60 * 1000), (req, res) => {
   const t = db.prepare(`${threadSelect} WHERE i.id=?`).get(req.params.id);
   if (!canSee(t, req.user)) return fail(res, 404, 'Not found');
   const body = str(req.body.body, 2000);
@@ -412,7 +472,7 @@ app.post('/api/threads/:id/messages', needUser, limit(60, 60 * 1000), (req, res)
 });
 
 // ---------- reporting + admin ----------
-app.post('/api/properties/:id/report', needUser, limit(10), (req, res) => {
+app.post('/api/properties/:id/report', needUser, needVerified, limit(10), (req, res) => {
   const p = db.prepare('SELECT id, owner_id FROM properties WHERE id=?').get(req.params.id);
   if (!p) return fail(res, 404, 'Not found');
   if (p.owner_id === req.user.id) return fail(res, 400, 'You cannot report your own listing');
@@ -502,11 +562,12 @@ app.delete('/api/favorites/:id', needUser, (req, res) => {
 });
 
 app.get('/api/types', (_req, res) => res.json(TYPES));
-app.get('/api/options', (_req, res) => res.json({ contactRoles: CONTACT_ROLES, types: TYPES, water: WATER, electricity: ELECTRICITY, amenities: AMENITIES }));
+app.get('/api/options', (_req, res) => res.json({ contactEmail: CONTACT_EMAIL, contactRoles: CONTACT_ROLES, types: TYPES, water: WATER, electricity: ELECTRICITY, amenities: AMENITIES }));
 
 function cleanup() {
   db.prepare(`DELETE FROM sessions WHERE created_at <= datetime('now', '-${SESSION_DAYS} days')`).run();
   db.prepare('DELETE FROM reset_tokens WHERE expires_at < ?').run(Date.now());
+  db.prepare('DELETE FROM verify_tokens WHERE expires_at < ?').run(Date.now());
 }
 cleanup(); setInterval(cleanup, 60 * 60 * 1000).unref();
 

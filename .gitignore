@@ -3,3 +3,6 @@ uploads
 *.db
 *.db-*
 .env
+deploy/.env
+deploy/backups/
+deploy/backup.log

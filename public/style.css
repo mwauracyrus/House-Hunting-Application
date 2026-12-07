@@ -51,3 +51,8 @@ table { width:100%; border-collapse:collapse; } td, th { padding:8px; border-bot
 .thread.unread b { color:var(--accent); }
 td.row { display:table-cell; white-space:nowrap; } td.row > * { margin-right:6px; }
 .filters.stats { align-items:stretch; }
+
+.banner { background:#fff6db; border-bottom:1px solid #f0d98a; padding:8px 20px; text-align:center; font-size:14px; }
+.banner button { margin-left:8px; padding:3px 10px; }
+#foot { text-align:center; padding:18px; font-size:13px; color:var(--mute); } #foot a { color:var(--mute); }
+.legal { max-width:760px; margin:0 auto; } .legal h1 { margin-top:0; } .legal h2 { font-size:17px; margin:22px 0 4px; } .legal ul { padding-left:20px; margin:6px 0; } .legal li { margin:4px 0; }
